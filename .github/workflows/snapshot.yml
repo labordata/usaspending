@@ -1,0 +1,65 @@
+# Copy everything currently published under usaspending/ to
+# usaspending-backups/<name>/ in the same bucket. R2 has no object versioning
+# and the Build workflow overwrites files in place, so this is how a month's
+# data is kept. The copy is server-side; nothing passes through the runner.
+
+name: Snapshot
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: "Snapshot folder name, e.g. 2026-11"
+        type: string
+        required: true
+
+# Same group as Build, so a snapshot never overlaps a build that is
+# overwriting files.
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  R2_BUCKET: labordata-warehouse-staging
+  SRC: usaspending/
+  NAME: ${{ inputs.name }}
+  AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  AWS_ENDPOINT_URL_S3: ${{ secrets.R2_ENDPOINT }}
+  AWS_DEFAULT_REGION: auto
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Copy and verify
+        shell: bash
+        run: |
+          [[ "$NAME" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "bad snapshot name"; exit 1; }
+          dest="usaspending-backups/$NAME/"
+
+          # "<path relative to prefix> <size>" for every object under a prefix
+          list() {
+            aws s3api list-objects-v2 --bucket "$R2_BUCKET" --prefix "$1" --output json \
+              | jq -r --arg p "$1" '.Contents[]? | "\(.Key | ltrimstr($p)) \(.Size)"' | sort
+          }
+
+          list "$dest" > existing.txt
+          if [ -s existing.txt ]; then
+            echo "$dest already has files; refusing to overwrite it"; exit 1
+          fi
+          list "$SRC" > source.txt
+          [ -s source.txt ] || { echo "nothing under $SRC"; exit 1; }
+
+          # metadata-directive: R2 doesn't implement the object-tagging calls
+          # the CLI otherwise makes for multipart copies.
+          aws s3 cp "s3://$R2_BUCKET/$SRC" "s3://$R2_BUCKET/$dest" \
+            --recursive --copy-props metadata-directive --no-progress
+
+          list "$dest" > copied.txt
+          diff source.txt copied.txt
+          cat copied.txt
+          awk '{n++; s+=$2} END {printf "verified %d files, %.2f GB\n", n, s/1e9}' copied.txt
