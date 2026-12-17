@@ -38,26 +38,30 @@ jobs:
       - name: Copy and verify
         shell: bash
         run: |
+          export LC_ALL=C
           [[ "$NAME" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "bad snapshot name"; exit 1; }
           dest="usaspending-backups/$NAME/"
 
           # "<path relative to prefix> <size>" for every object under a prefix
           list() {
             aws s3api list-objects-v2 --bucket "$R2_BUCKET" --prefix "$1" --output json \
-              | jq -r --arg p "$1" '.Contents[]? | "\(.Key | ltrimstr($p)) \(.Size)"' | sort
+              | jq -r --arg p "$1" '.Contents[]? | "\(.Key | ltrimstr($p)) \(.Size)"' | LC_ALL=C sort
           }
 
           list "$dest" > existing.txt
-          if [ -s existing.txt ]; then
-            echo "$dest already has files; refusing to overwrite it"; exit 1
-          fi
           list "$SRC" > source.txt
           [ -s source.txt ] || { echo "nothing under $SRC"; exit 1; }
+          # An interrupted snapshot can be resumed, but never overwrite one
+          # taken from different data.
+          if [ -n "$(comm -23 existing.txt source.txt)" ]; then
+            echo "$dest holds files that differ from $SRC; refusing to overwrite"; exit 1
+          fi
 
-          # metadata-directive: R2 doesn't implement the object-tagging calls
-          # the CLI otherwise makes for multipart copies.
+          # R2 doesn't implement the object-tagging calls the CLI makes for
+          # multipart copies, so copy every file in a single request (limit 5 GB).
+          aws configure set default.s3.multipart_threshold 4GB
           aws s3 cp "s3://$R2_BUCKET/$SRC" "s3://$R2_BUCKET/$dest" \
-            --recursive --copy-props metadata-directive --no-progress
+            --recursive --no-progress --cli-read-timeout 600
 
           list "$dest" > copied.txt
           diff source.txt copied.txt
